@@ -130,6 +130,17 @@ async function createAuditoria(sql, env, body) {
     }
   }
 
+  // Diagnóstico: auditoría de práctica (para que alguien se entrene en cómo
+  // auditar) que usa el catálogo real igual que una auditoría normal, pero
+  // queda marcada para no mezclarse con el promedio del Dashboard ni de
+  // Layouts 5S — así las ~2 auditorías "reales" por sector y mes mantienen
+  // coherencia con lo que se viene midiendo. Sigue apareciendo en Historial,
+  // Auditorías recientes y Plan de Acción (a diferencia de Competencia).
+  const esDiagnostico = body.es_diagnostico === true || body.es_diagnostico === 1;
+  if (esCompetencia && esDiagnostico) {
+    return errorResponse('Una auditoría no puede ser Competencia y Diagnóstico a la vez', env);
+  }
+
   const { anio, mes } = anioMesDeFecha(body.fecha);
   const objetivoRows = await sql(
     'SELECT objetivo FROM monthly_targets WHERE audit_type = $1 AND anio = $2 AND mes = $3',
@@ -142,8 +153,9 @@ async function createAuditoria(sql, env, body) {
        (audit_type, area_id, sector_id, planta_id, uet_id, uet_sector_id,
         fecha, turno, evaluador, supervisor_lider, jefe_gerente,
         puntaje_objetivo, responsable, puntaje_total, estado,
-        es_competencia, comp_planta, comp_uet, comp_sector, comp_subsector)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,'en_progreso',$14,$15,$16,$17,$18)
+        es_competencia, comp_planta, comp_uet, comp_sector, comp_subsector,
+        es_diagnostico)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,'en_progreso',$14,$15,$16,$17,$18,$19)
      RETURNING *`,
     [
       body.audit_type,
@@ -160,6 +172,7 @@ async function createAuditoria(sql, env, body) {
       esCompetencia ? body.comp_uet : null,
       esCompetencia ? body.comp_sector : null,
       esCompetencia ? body.comp_subsector : null,
+      esDiagnostico,
     ]
   );
   return json(normalizeAudit(rows[0]), env, { status: 201 });
@@ -187,6 +200,16 @@ async function listAuditorias(sql, env, params) {
     where.push(`fecha <= $${i++}`);
     values.push(params.get('hasta'));
   }
+  // Mismo segmentador de año/mes que usa el Dashboard, para poder acotar el
+  // Historial (y lo que lo use) sin tener que armar un rango desde/hasta a mano.
+  if (params.get('anio')) {
+    where.push(`EXTRACT(YEAR FROM fecha) = $${i++}`);
+    values.push(params.get('anio'));
+  }
+  if (params.get('mes')) {
+    where.push(`EXTRACT(MONTH FROM fecha) = $${i++}`);
+    values.push(params.get('mes'));
+  }
   // Las auditorías de competencia son "aparte de lo habitual": por defecto
   // quedan afuera de este listado (Selección / Historial / Plan de Acción),
   // y solo aparecen si se pide explícitamente con competencia=1.
@@ -199,7 +222,8 @@ async function listAuditorias(sql, env, params) {
   const rows = await sql(
     `SELECT id, audit_type, fecha, evaluador, planta_id, uet_id, uet_sector_id,
             area_id, sector_id, puntaje_total, puntaje_objetivo, estado, created_at,
-            es_competencia, comp_planta, comp_uet, comp_sector, comp_subsector
+            es_competencia, comp_planta, comp_uet, comp_sector, comp_subsector,
+            es_diagnostico
      FROM audits
      ${whereSql}
      ORDER BY fecha DESC, id DESC
@@ -409,17 +433,27 @@ async function listPlanAccion(sql, env, params) {
   if (params.get('pendientes') === '1') { where.push(`pa.estado <> 'cerrada'`); }
   if (params.get('audit_type')) { where.push(`a.audit_type = $${i++}`); values.push(params.get('audit_type')); }
   if (params.get('planta_id')) { where.push(`a.planta_id = $${i++}`); values.push(params.get('planta_id')); }
+  if (params.get('uet_id')) { where.push(`a.uet_id = $${i++}`); values.push(params.get('uet_id')); }
   if (params.get('uet_sector_id')) { where.push(`a.uet_sector_id = $${i++}`); values.push(params.get('uet_sector_id')); }
   if (params.get('area_id')) { where.push(`a.area_id = $${i++}`); values.push(params.get('area_id')); }
   if (params.get('sector_id')) { where.push(`a.sector_id = $${i++}`); values.push(params.get('sector_id')); }
+  // Mismo segmentador año/mes que el Dashboard — filtra por la fecha de la
+  // auditoría que generó la acción (no por la fecha de vencimiento).
+  if (params.get('anio')) { where.push(`EXTRACT(YEAR FROM a.fecha) = $${i++}`); values.push(params.get('anio')); }
+  if (params.get('mes')) { where.push(`EXTRACT(MONTH FROM a.fecha) = $${i++}`); values.push(params.get('mes')); }
   if (params.get('audit_id')) { where.push(`pa.audit_id = $${i++}`); values.push(params.get('audit_id')); }
   if (params.get('exclude_audit_id')) { where.push(`pa.audit_id <> $${i++}`); values.push(params.get('exclude_audit_id')); }
+  // Las auditorías de competencia quedan "aparte de lo habitual" en toda la
+  // app (ver README punto 9) — Plan de Acción no es la excepción, salvo que
+  // se pida explícitamente con competencia=1.
+  where.push(`a.es_competencia = $${i++}`);
+  values.push(params.get('competencia') === '1');
 
   const limit = Math.min(Number(params.get('limit')) || 200, 500);
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   const rows = await sql(
-    `SELECT pa.*, a.audit_type, a.fecha AS audit_fecha, ri.nombre AS item_nombre,
+    `SELECT pa.*, a.audit_type, a.fecha AS audit_fecha, a.es_diagnostico, ri.nombre AS item_nombre,
             COALESCE(us.nombre, s.nombre) AS sector_nombre, p.nombre AS planta_nombre
      FROM plan_accion pa
      JOIN audits a ON a.id = pa.audit_id
@@ -573,7 +607,9 @@ async function getDashboard(sql, env, params) {
   function buildFiltro({ incluirAnioMes }) {
     // Las auditorías de competencia tienen su propia pantalla de indicadores
     // (GET /competencia) y nunca deben mezclarse con el promedio "habitual".
-    const clauses = [`a.audit_type = $1`, `a.es_competencia = false`];
+    // Las de Diagnóstico (práctica) tampoco: cuentan como registro en
+    // Historial/Plan de Acción, pero no deben mover el promedio del mes.
+    const clauses = [`a.audit_type = $1`, `a.es_competencia = false`, `a.es_diagnostico = false`];
     const values = [tipo];
     let n = 2;
     if (plantaId) { clauses.push(`a.planta_id = $${n++}`); values.push(plantaId); }
@@ -592,7 +628,7 @@ async function getDashboard(sql, env, params) {
   // Año) — no depende del resto del segmentador, solo del tipo.
   const aniosRows = await sql(
     `SELECT DISTINCT EXTRACT(YEAR FROM fecha)::int AS anio FROM audits
-     WHERE audit_type = $1 AND es_competencia = false ORDER BY anio DESC`,
+     WHERE audit_type = $1 AND es_competencia = false AND es_diagnostico = false ORDER BY anio DESC`,
     [tipo]
   );
   const aniosDisponibles = aniosRows.map((r) => r.anio);
@@ -802,13 +838,57 @@ async function getCompetenciaIndicadores(sql, env, params) {
   }, env);
 }
 
+// -------------------------------------------------------------------------
+// GET /layouts  (solapa "Layouts 5S": estado del mes por sector, para la
+// planta elegida, pensado para recordar qué sectores todavía no se
+// auditaron ese mes. Usa el mismo catálogo real de uet_sectores que ya
+// cargan las auditorías — no replica la geometría del plano en PDF, pero sí
+// cada sector/UET que existe hoy en la base.)
+// -------------------------------------------------------------------------
+async function getLayoutMensual(sql, env, params) {
+  const plantaId = params.get('planta_id');
+  if (!plantaId) return errorResponse('planta_id es requerido', env);
+  const now = new Date();
+  const anio = Number(params.get('anio')) || now.getFullYear();
+  const mes = Number(params.get('mes')) || now.getMonth() + 1;
+
+  const objetivoRows = await sql(
+    'SELECT objetivo FROM monthly_targets WHERE audit_type = $1 AND anio = $2 AND mes = $3',
+    ['planta', anio, mes]
+  );
+  const objetivo = objetivoRows[0] ? Number(objetivoRows[0].objetivo) : null;
+
+  const rows = await sql(
+    `SELECT uet_sector_id, AVG(puntaje_total) AS promedio, COUNT(*) AS cantidad, MAX(fecha) AS ultima_fecha
+     FROM audits
+     WHERE audit_type = 'planta' AND es_competencia = false AND es_diagnostico = false AND planta_id = $1
+       AND uet_sector_id IS NOT NULL
+       AND EXTRACT(YEAR FROM fecha) = $2 AND EXTRACT(MONTH FROM fecha) = $3
+     GROUP BY uet_sector_id`,
+    [plantaId, anio, mes]
+  );
+
+  return json({
+    planta_id: Number(plantaId),
+    anio,
+    mes,
+    objetivo,
+    sectores: rows.map((r) => ({
+      uet_sector_id: r.uet_sector_id,
+      promedio: r.promedio !== null && r.promedio !== undefined ? Number(r.promedio) : null,
+      cantidad: Number(r.cantidad),
+      ultima_fecha: normalizeDateField({ fecha: r.ultima_fecha }, 'fecha').fecha,
+    })),
+  }, env);
+}
+
 // Exportadas también con nombre para poder testear la lógica de negocio
 // (queries SQL, recálculos) desde Node con un adaptador `sql` distinto
 // (ver /sql/README de pruebas locales) sin pasar por el runtime de Workers.
 export {
   recalcPuntajeTotal, getCatalogos, getRubrica, createAuditoria, listAuditorias,
   getAuditoria, updateAuditoria, deleteAuditoria, upsertPuntaje, subirFoto, servirFoto, borrarFoto, getDashboard,
-  getCompetenciaIndicadores,
+  getCompetenciaIndicadores, getLayoutMensual,
   listPlanAccion, createPlanAccion, updatePlanAccion, regenerarPlanAccion,
 };
 
@@ -838,6 +918,9 @@ export default {
       }
       if (parts[0] === 'competencia' && request.method === 'GET') {
         return await getCompetenciaIndicadores(sql, env, url.searchParams);
+      }
+      if (parts[0] === 'layouts' && request.method === 'GET') {
+        return await getLayoutMensual(sql, env, url.searchParams);
       }
       if (parts[0] === 'auditorias' && parts.length === 1) {
         if (request.method === 'GET') return await listAuditorias(sql, env, url.searchParams);

@@ -92,6 +92,12 @@ con cuidado o crear un segundo proyecto/branch de Neon para pruebas.
   igual `schema.sql` → `seed.sql` → `002_plan_accion.sql` → esta, en ese
   orden (el seed sigue trayendo la estructura vieja; esta migración es la
   que la deja bien).
+- `sql/004_competencia.sql` — migración idempotente que suma `es_competencia`
+  + los campos de encabezado a mano (`comp_planta`, `comp_uet`,
+  `comp_sector`, `comp_subsector`) a `audits`, para la modalidad
+  "🏆 Competencia" (ver más abajo).
+- `sql/005_diagnostico.sql` — migración idempotente que suma `es_diagnostico`
+  a `audits`, para la modalidad "📝 Diagnóstico" (ver más abajo).
 - `sql/seed.sql` — áreas/sectores/plantas/UET/rúbricas S1-S5 (Planta, Pañol,
   Oficina) y objetivos mensuales 2026 de Planta (30 en enero → 75 en
   diciembre, lineal). Generado automáticamente desde los mismos datos ya
@@ -142,11 +148,35 @@ acciones correctivas cuando la UET es grande), no se audita a nivel grupo.
 | POST | `/auditorias/:id/puntajes/:itemId/fotos` | sube una foto (binario) |
 | GET | `/fotos/:key` | sirve una foto desde R2 |
 | DELETE | `/fotos/:id` | borra una foto |
-| GET | `/dashboard` | radar (promedio de % por categoría), puntaje total (promedio), evolución mensual y comparativo por sector/UET/planta (todo como PROMEDIO de las auditorías que matchean el segmentador). Filtros: tipo, planta_id, uet_id, uet_sector_id, `anio` (año puntual, o se omite / `todos` para promediar todos los años), `mes` (1-12, o se omite / `todos` para todos los meses) |
-| GET | `/plan-accion` | lista acciones (IA + manuales) de todas las auditorías (filtros: estado, `pendientes=1` [abierta + en_proceso, todo lo no cerrado], audit_type, planta_id, uet_sector_id, area_id, sector_id, audit_id, `exclude_audit_id`, limit) |
+| GET | `/dashboard` | radar (promedio de % por categoría), puntaje total (promedio), evolución mensual y comparativo por sector/UET/planta (todo como PROMEDIO de las auditorías que matchean el segmentador, **excluyendo** `es_competencia` y `es_diagnostico`). Filtros: tipo, planta_id, uet_id, uet_sector_id, `anio` (año puntual, o se omite / `todos` para promediar todos los años), `mes` (1-12, o se omite / `todos` para todos los meses) |
+| GET | `/plan-accion` | lista acciones (IA + manuales) de todas las auditorías (filtros: estado, `pendientes=1` [abierta + en_proceso, todo lo no cerrado], audit_type, planta_id, `uet_id`, uet_sector_id, area_id, sector_id, `anio`, `mes`, audit_id, `exclude_audit_id`, limit; excluye por defecto `es_competencia`) |
 | POST | `/plan-accion` | crea una acción manual (`audit_id` + `descripcion` requeridos; opcionales: `rubric_item_id`, `audit_score_id`, `responsable`, `fecha_compromiso`) |
 | PUT | `/plan-accion/:id` | actualiza una acción (descripcion, responsable, fecha_compromiso, fecha_cierre, estado: `abierta`/`en_proceso`/`cerrada`) |
 | POST | `/plan-accion/:id/regenerar` | vuelve a pedirle a la IA una sugerencia para esa misma acción (solo acciones de origen IA) |
+| GET | `/competencia` | indicadores de la "🏆 Competencia" anual — radar + puntaje total + comparativo por subsector, de las auditorías con `es_competencia=true` (totalmente aparte del Dashboard habitual). Filtros: tipo, `anio`, `subsector` |
+| GET | `/layouts` | para Layouts 5S: promedio del mes por `uet_sector_id` de una planta (excluye `es_competencia` y `es_diagnostico`), más el objetivo real de ese mes/tipo desde `monthly_targets` (75 si no hay fila). Filtros requeridos: `planta_id`, `anio`, `mes` |
+
+`POST /auditorias` acepta además `es_competencia` y `es_diagnostico`
+(mutuamente excluyentes) para marcar la modalidad — ver "Modalidades" más
+abajo.
+
+## Modalidades (`es_competencia` / `es_diagnostico`)
+
+Además de la auditoría normal, `audits` admite dos flags booleanos
+mutuamente excluyentes:
+
+- **`es_competencia`** — competencia anual entre sectores/subsectores. El
+  encabezado de ubicación se completa a mano (`comp_planta`, `comp_uet`,
+  `comp_sector`, `comp_subsector`), no viene del catálogo. Queda **afuera**
+  de `/auditorias` (Historial), `/plan-accion` y del promedio de
+  `/dashboard` y `/layouts` — tiene su propio endpoint `/competencia`.
+- **`es_diagnostico`** — auditoría de práctica (para entrenarse en cómo
+  auditar), con el catálogo real igual que una normal. Queda **excluida**
+  del promedio de `/dashboard` y `/layouts` (para no alterar las ~2
+  auditorías reales por sector/mes), pero a diferencia de Competencia **sí
+  sigue apareciendo** en `/auditorias` (Historial) y `/plan-accion` — el
+  objetivo es dejar un registro visible marcado como práctica, no que
+  desaparezca.
 
 Toda la lógica fue probada end-to-end contra Postgres local (schema + seed +
 flujo completo crear→puntuar→cerrar→dashboard, y el plan de acción:
